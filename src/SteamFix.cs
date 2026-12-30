@@ -14,6 +14,9 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
+
 namespace SteamFix
 {
     internal class Candidate
@@ -36,7 +39,7 @@ namespace SteamFix
 
     internal static class Program
     {
-        private const string Ver = "1.0";
+        private const string Ver = "1.1";
         private const string BeginMark = "# === SteamFix BEGIN (Steam CDN hosts) ===";
         private const string EndMark = "# === SteamFix END ===";
         private const int ConnectTimeoutMs = 2500;
