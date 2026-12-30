@@ -11,6 +11,7 @@ using System.Net.Sockets;
 using System.Reflection;
 using System.Security.Principal;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 
 namespace SteamFix
@@ -20,10 +21,17 @@ namespace SteamFix
         public string Host;
         public string IP;
         public bool TcpOk;
-        public int ConnectMs = 9999;
-        public bool HttpOk;
         public int HttpStatus;
-        public int Score;
+        public int ResponseMs;
+        public bool HttpOk
+        {
+            get
+            {
+                return (HttpStatus >= 200 && HttpStatus < 300)
+                    || HttpStatus == 301 || HttpStatus == 302 || HttpStatus == 303
+                    || HttpStatus == 307 || HttpStatus == 308;
+            }
+        }
     }
 
     internal static class Program
@@ -40,6 +48,7 @@ namespace SteamFix
         private static bool NoPause;
         private static bool DoRestore;
         private static string HostsFileOverride;
+        private static string DataDir;
         private static readonly List<string> Log = new List<string>();
 
         private static readonly string[] CdnHosts = new string[]
@@ -73,6 +82,16 @@ namespace SteamFix
             Console.OutputEncoding = Encoding.Default;
             try { Console.Title = "SteamFix v" + Ver + " - Steam 下载修复工具"; }
             catch { }
+            string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SteamFix");
+            return Run(args, dir, IsAdmin, RunCommand);
+        }
+
+        internal static int Run(string[] args, string dataDir, Func<bool> isAdmin, Func<ProcessStartInfo, int, int> runCommand)
+        {
+            DryRun = NoPause = DoRestore = false;
+            HostsFileOverride = null;
+            DataDir = dataDir;
+            Log.Clear();
 
             foreach (string a in args)
             {
@@ -86,21 +105,26 @@ namespace SteamFix
 
             Banner();
 
-            if (DoRestore)
-            {
-                if (!EnsureAdmin(args)) return 0;
-                int removed = RemoveBlock();
-                Say(removed > 0 ? "已删除 hosts 里的 Steam CDN 加速条目 (" + removed + " 行)。" : "hosts 里没有找到本工具添加的条目。", ConsoleColor.Green);
-                FlushDns();
-                Say("恢复完成。建议重启 Steam。", ConsoleColor.Green);
-                SaveLog();
-                Pause();
-                return 0;
-            }
-
             try
             {
-                if (!EnsureAdmin(args)) return 0;
+                if (!DryRun && HostsFileOverride == null && !isAdmin())
+                    return RunElevated(runCommand);
+
+                if (DoRestore)
+                {
+                    int removed = UpdateHosts(HostsPath(), DataDir, null, DryRun);
+                    if (removed == 0)
+                        Say("hosts 里没有找到本工具添加的条目, 未修改。", ConsoleColor.Gray);
+                    else if (DryRun)
+                        Say("[试运行模式] 将删除 " + removed + " 行, 未修改 hosts。", ConsoleColor.Yellow);
+                    else
+                    {
+                        Say("已删除 hosts 里的 Steam CDN 加速条目 (" + removed + " 行)。", ConsoleColor.Green);
+                        if (!FlushDns(runCommand)) return Finish(4);
+                        Say("恢复完成。建议重启 Steam。", ConsoleColor.Green);
+                    }
+                    return Finish(0);
+                }
 
                 Say("第 1 步 / 4  通过公共 DNS 解析 Steam 内容服务器域名 ...", ConsoleColor.Cyan);
                 Dictionary<string, List<string>> names = ResolveAll();
@@ -113,7 +137,7 @@ namespace SteamFix
 
                 Say("第 2 步 / 4  逐个实测哪些节点真的能连上并返回数据 ...", ConsoleColor.Cyan);
                 List<Candidate> all = BuildCandidates(names);
-                Say("   共 " + all.Count + " 个候选, 并发探测中 (最长约 " + Math.Max(5, all.Count / 40 + 6) + " 秒) ...", ConsoleColor.Gray);
+                Say("   共 " + all.Count + " 个候选, 并发探测中 ...", ConsoleColor.Gray);
                 ProbeAll(all);
 
                 int live = all.Count(delegate (Candidate c) { return c.HttpOk; });
@@ -126,11 +150,8 @@ namespace SteamFix
 
                 if (lines.Count == 0)
                 {
-                    Say("没能找到任何可用节点, 可能是当前网络对 Steam 内容服务器完全封锁。", ConsoleColor.Red);
-                    Say("建议改用游戏加速器 (雷神/UU/奇游 等), 或换个网络再试。", ConsoleColor.Yellow);
-                    SaveLog();
-                    Pause();
-                    return 2;
+                    Say("没有节点通过 HTTP 探测, 未修改 hosts。请检查网络后重试。", ConsoleColor.Red);
+                    return Finish(2);
                 }
 
                 Say("第 3 步 / 4  写入 hosts 文件 ...", ConsoleColor.Cyan);
@@ -141,12 +162,9 @@ namespace SteamFix
                 }
                 else
                 {
-                    string backup = BackupHosts();
-                    Say("   已备份原 hosts -> " + backup, ConsoleColor.Gray);
-                    WriteBlock(lines);
+                    UpdateHosts(HostsPath(), DataDir, lines, false);
                     Say("   已写入 " + lines.Count + " 条记录", ConsoleColor.Green);
-                    FlushDns();
-                    Say("   已刷新 DNS 缓存", ConsoleColor.Gray);
+                    if (!FlushDns(runCommand)) return Finish(4);
                 }
                 Console.WriteLine();
 
@@ -170,22 +188,27 @@ namespace SteamFix
                 }
 
                 Console.WriteLine();
-                Say("完成! 打开 Steam 应该就能正常下载了。", ConsoleColor.Green);
-                Say("如果以后又出现同样问题 (CDN 节点会变动), 重新运行本工具即可。", ConsoleColor.Gray);
-                Say("想撤销改动: 运行 SteamFix.exe --restore", ConsoleColor.DarkGray);
-                SaveLog();
-                Pause();
-                return 0;
+                if (!DryRun)
+                {
+                    Say("完成! 请打开 Steam 验证下载。", ConsoleColor.Green);
+                    Say("想撤销改动: 运行 SteamFix.exe --restore", ConsoleColor.DarkGray);
+                }
+                return Finish(0);
             }
             catch (Exception ex)
             {
                 Console.WriteLine();
                 Say("出错了: " + ex.Message, ConsoleColor.Red);
                 Say(ex.ToString(), ConsoleColor.DarkGray);
-                SaveLog();
-                Pause();
-                return 1;
+                return Finish(1);
             }
+        }
+
+        private static int Finish(int code)
+        {
+            SaveLog();
+            Pause();
+            return code;
         }
 
         // ---------- 界面 ----------
@@ -209,6 +232,7 @@ namespace SteamFix
             Console.WriteLine("  SteamFix.exe              探测可用 CDN 节点并写入 hosts (需要管理员)");
             Console.WriteLine("  SteamFix.exe --dry-run    只探测不修改 (看看有哪些节点可用)");
             Console.WriteLine("  SteamFix.exe --restore    删除本工具添加到 hosts 的内容");
+            Console.WriteLine("  SteamFix.exe --restore --dry-run    仅预览要删除的行数");
             Console.WriteLine("  SteamFix.exe --nopause    结束后不等待按键");
             Console.WriteLine();
             Console.WriteLine("原理: Steam 下载时会把分片请求重定向到 CDN 节点, 但校园网/运营商");
@@ -276,19 +300,22 @@ namespace SteamFix
             catch { return false; }
         }
 
-        private static bool EnsureAdmin(string[] args)
+        private static int RunCommand(ProcessStartInfo info, int timeoutMs)
         {
-            if (IsAdmin()) return true;
-            if (HostsFileOverride != null)
+            using (Process child = Process.Start(info))
             {
-                Say("提示: 指定了自定义 hosts 文件, 跳过提权。", ConsoleColor.DarkGray);
-                return true;
+                if (child == null) throw new InvalidOperationException("未启动进程: " + info.FileName);
+                if (!child.WaitForExit(timeoutMs))
+                {
+                    child.Kill();
+                    throw new TimeoutException(info.FileName + " 超时。");
+                }
+                return child.ExitCode;
             }
-            if (DryRun)
-            {
-                Say("提示: 试运行模式不修改任何文件, 无需管理员权限。", ConsoleColor.DarkGray);
-                return true;
-            }
+        }
+
+        private static int RunElevated(Func<ProcessStartInfo, int, int> runCommand)
+        {
             Say("需要管理员权限来修改 hosts 文件, 正在申请提权 ...", ConsoleColor.Yellow);
             Say("请在弹窗里点『是』。", ConsoleColor.Yellow);
             try
@@ -297,17 +324,15 @@ namespace SteamFix
                 psi.FileName = Assembly.GetExecutingAssembly().Location;
                 psi.UseShellExecute = true;
                 psi.Verb = "runas";
-                psi.Arguments = string.Join(" ", args);
+                psi.Arguments = (DoRestore ? "--restore " : "") + (NoPause ? "--nopause" : "");
                 psi.WorkingDirectory = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
-                Process.Start(psi);
-                return false;
+                return runCommand(psi, -1);
             }
             catch (Exception ex)
             {
                 Say("提权被取消或失败: " + ex.Message, ConsoleColor.Red);
                 Say("请右键 SteamFix.exe -> 以管理员身份运行。", ConsoleColor.Yellow);
-                Pause();
-                return false;
+                return Finish(3);
             }
         }
 
@@ -471,8 +496,8 @@ namespace SteamFix
                 Candidate local = c;
                 tasks.Add(Task.Factory.StartNew(delegate { Probe(local); }));
             }
-            try { Task.WaitAll(tasks.ToArray(), 90000); }
-            catch { }
+            if (!Task.WaitAll(tasks.ToArray(), 90000))
+                throw new TimeoutException("节点探测超时, 未修改 hosts。");
         }
 
         private static void Probe(Candidate c)
@@ -489,7 +514,6 @@ namespace SteamFix
                 }
                 tcp.EndConnect(ar);
                 c.TcpOk = true;
-                c.ConnectMs = (int)sw.ElapsedMilliseconds;
 
                 NetworkStream ns = tcp.GetStream();
                 ns.ReadTimeout = ReadTimeoutMs;
@@ -499,38 +523,63 @@ namespace SteamFix
                 ns.Write(rb, 0, rb.Length);
                 ns.Flush();
 
-                byte[] buf = new byte[1024];
-                int n = ns.Read(buf, 0, buf.Length);
-                if (n > 0)
-                {
-                    c.HttpOk = true;
-                    string head = Encoding.ASCII.GetString(buf, 0, n);
-                    int sp = head.IndexOf(' ');
-                    if (sp > 0 && head.Length >= sp + 4)
-                    {
-                        int code;
-                        if (int.TryParse(head.Substring(sp + 1, 3), out code)) c.HttpStatus = code;
-                    }
-                }
+                c.HttpStatus = ReadHttpStatus(ns);
             }
-            catch { }
-            finally { try { tcp.Close(); } catch { } }
-
-            if (c.HttpOk) c.Score = 10000 - Math.Min(3000, c.ConnectMs);
-            else if (c.TcpOk) c.Score = 1000 - Math.Min(900, c.ConnectMs);
-            else c.Score = -1;
+            catch (IOException) { }
+            catch (SocketException) { }
+            finally
+            {
+                c.ResponseMs = (int)sw.ElapsedMilliseconds;
+                tcp.Close();
+            }
         }
 
-        private static List<string> PickBest(List<Candidate> all)
+        // TCP 可能拆分响应头。限制总读取时间和头部大小, 不下载正文。
+        internal static int ReadHttpStatus(Stream stream)
+        {
+            Stopwatch timer = Stopwatch.StartNew();
+            byte[] buf = new byte[16384];
+            int used = 0;
+            while (used < buf.Length)
+            {
+                int remaining = ReadTimeoutMs - (int)timer.ElapsedMilliseconds;
+                if (remaining <= 0) return 0;
+                if (stream.CanTimeout) stream.ReadTimeout = remaining;
+                int n = stream.Read(buf, used, buf.Length - used);
+                if (n == 0) return 0;
+                int start = Math.Max(3, used);
+                used += n;
+                for (int i = start; i < used; i++)
+                {
+                    if (buf[i - 3] != 13 || buf[i - 2] != 10 || buf[i - 1] != 13 || buf[i] != 10) continue;
+                    string[] header = Encoding.ASCII.GetString(buf, 0, i - 3)
+                        .Split(new string[] { "\r\n" }, StringSplitOptions.None);
+                    Match status = Regex.Match(header[0], @"\AHTTP/1\.[01] ([1-5][0-9]{2})(?: [^\r\n]*)?\z");
+                    if (!status.Success) return 0;
+                    int code = int.Parse(status.Groups[1].Value);
+                    bool location = false;
+                    for (int j = 1; j < header.Length; j++)
+                    {
+                        int colon = header[j].IndexOf(':');
+                        if (colon < 1 || !Regex.IsMatch(header[j], @"\A[!#$%&'*+.^_|~0-9A-Za-z-]+:[^\r\n]*\z")) return 0;
+                        if (header[j].StartsWith("Location:", StringComparison.OrdinalIgnoreCase)
+                            && header[j].Substring(colon + 1).Trim().Length > 0) location = true;
+                    }
+                    if (code >= 300 && code < 400 && !location) return 0;
+                    return code;
+                }
+            }
+            return 0;
+        }
+
+        internal static List<string> PickBest(List<Candidate> all)
         {
             List<string> lines = new List<string>();
             foreach (string h in CdnHosts)
             {
                 string host = h;
                 List<Candidate> grp = all.Where(delegate (Candidate c) { return c.Host == host && c.HttpOk; }).ToList();
-                if (grp.Count == 0)
-                    grp = all.Where(delegate (Candidate c) { return c.Host == host && c.TcpOk; }).ToList();
-                grp = grp.OrderByDescending(delegate (Candidate c) { return c.Score; }).Take(KeepPerHost).ToList();
+                grp = grp.OrderBy(delegate (Candidate c) { return c.ResponseMs; }).Take(KeepPerHost).ToList();
                 foreach (Candidate c in grp)
                     lines.Add(Pad(c.IP, 17) + c.Host);
             }
@@ -542,7 +591,8 @@ namespace SteamFix
             Say("   实测结果 (只列能连上的):", ConsoleColor.Cyan);
             List<Candidate> ok = all.Where(delegate (Candidate c) { return c.TcpOk; })
                                    .OrderBy(delegate (Candidate c) { return c.Host; })
-                                   .ThenByDescending(delegate (Candidate c) { return c.Score; })
+                                   .ThenByDescending(delegate (Candidate c) { return c.HttpOk; })
+                                   .ThenBy(delegate (Candidate c) { return c.ResponseMs; })
                                    .ToList();
             if (ok.Count == 0) { Say("     (无)", ConsoleColor.Red); return; }
 
@@ -552,11 +602,13 @@ namespace SteamFix
             foreach (Candidate c in ok)
             {
                 bool sel = chosenSet.Contains(Pad(c.IP, 17) + c.Host);
-                string state = c.HttpOk ? ("HTTP " + (c.HttpStatus > 0 ? c.HttpStatus.ToString() : "?") + " 正常") : "仅端口通";
+                string state = c.HttpStatus == 0 ? "HTTP 无效或超时" : "HTTP " + c.HttpStatus + (c.HttpOk ? " 正常" : " 未通过");
+                string row = "     " + (sel ? "[采用] " : "       ") + Pad(c.Host, 26) + Pad(c.IP, 17)
+                    + Pad(c.ResponseMs + "ms", 9) + state;
                 Console.ForegroundColor = sel ? ConsoleColor.Green : (c.HttpOk ? ConsoleColor.Gray : ConsoleColor.DarkGray);
-                Console.WriteLine("     " + (sel ? "[采用] " : "       ") + Pad(c.Host, 26) + Pad(c.IP, 17) + Pad(c.ConnectMs + "ms", 9) + state);
+                Console.WriteLine(row);
                 Console.ResetColor();
-                Log.Add("     " + (sel ? "[采用] " : "       ") + Pad(c.Host, 26) + Pad(c.IP, 17) + Pad(c.ConnectMs + "ms", 9) + state);
+                Log.Add(row);
             }
         }
 
@@ -568,92 +620,135 @@ namespace SteamFix
             return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "drivers\\etc\\hosts");
         }
 
-        private static string[] StripBlock(string[] src, out int removed)
+        // 只删除完整配对的标记块。保留其余各行原有的换行符和末尾空白。
+        private static string StripBlock(string text, out int removed)
         {
-            List<string> outl = new List<string>();
-            bool skip = false;
+            string[] parts = Regex.Split(text, @"(\r\n|\r|\n)");
+            StringBuilder kept = new StringBuilder(text.Length);
+            bool inside = false;
             removed = 0;
-            foreach (string l in src)
+            for (int i = 0; i < parts.Length; i += 2)
             {
-                string t = l.Trim();
-                if (t == BeginMark) { skip = true; removed++; continue; }
-                if (t == EndMark) { skip = false; removed++; continue; }
-                if (skip) { removed++; continue; }
-                outl.Add(l);
+                string line = parts[i].Trim(' ', '\t');
+                if (line == BeginMark)
+                {
+                    if (inside) throw new InvalidDataException("hosts 中的 SteamFix 开始标记重复。");
+                    inside = true;
+                }
+                if (line == EndMark && !inside)
+                    throw new InvalidDataException("hosts 中的 SteamFix 结束标记缺少开始标记。");
+                if (inside)
+                {
+                    removed++;
+                    if (line == EndMark) inside = false;
+                }
+                else
+                {
+                    kept.Append(parts[i]);
+                    if (i + 1 < parts.Length) kept.Append(parts[i + 1]);
+                }
             }
-            return outl.ToArray();
+            if (inside) throw new InvalidDataException("hosts 中的 SteamFix 标记不完整, 请检查结束标记。");
+            return kept.ToString();
         }
 
-        // 保留原 hosts 的编码: UTF-8 BOM / UTF-16 -> 原样; 否则用系统 ANSI(中文系统为 GBK)
-        private static Encoding EncOf(string path)
+        // 新增内容全是 ASCII。对无 BOM 的 UTF-8、GBK 等按字节一一映射,
+        // 不猜测代码页, 避免解码再编码时损坏原文件的非 ASCII 字节。
+        private static Encoding HostsEncoding(byte[] raw)
         {
+            if (raw.Length >= 2 && raw[0] == 0xFF && raw[1] == 0xFE)
+                return new UnicodeEncoding(false, true, true);
+            if (raw.Length >= 2 && raw[0] == 0xFE && raw[1] == 0xFF)
+                return new UnicodeEncoding(true, true, true);
+            if (raw.Length >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF)
+                return new UTF8Encoding(true, true);
+            return Encoding.GetEncoding(28591);
+        }
+
+        // lines 为 null 表示恢复。先校验文件, 确认需要写入后再备份并原子替换。
+        internal static int UpdateHosts(string path, string backupDir, List<string> lines, bool preview)
+        {
+            path = Path.GetFullPath(path);
+            byte[] original = File.ReadAllBytes(path);
+            Encoding enc = HostsEncoding(original);
+            int offset = enc.GetPreamble().Length;
+            string text = enc.GetString(original, offset, original.Length - offset);
+            if (text.IndexOf('\0') >= 0)
+                throw new InvalidDataException("无法识别 hosts 编码, 未修改文件。");
+            int removed;
+            string result = StripBlock(text, out removed);
+            if (preview || (lines == null && removed == 0)) return removed;
+
+            if (lines != null)
+            {
+                if (lines.Count == 0) throw new ArgumentException("没有可用的 hosts 条目。");
+                Match match = Regex.Match(result, @"\r\n|\r|\n");
+                string nl = match.Success ? match.Value : Environment.NewLine;
+                // 放在文件开头, 使原文件即使没有结尾换行也能逐字节恢复。
+                result = BeginMark + nl
+                    + "# Generated by SteamFix v" + Ver + " at " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture) + nl
+                    + "# SteamFix.exe --restore   removes this block." + nl
+                    + string.Join(nl, lines) + nl + EndMark + nl + result;
+            }
+
+            Directory.CreateDirectory(backupDir);
+            string backup = Path.Combine(backupDir, "hosts.bak_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + "_" + Guid.NewGuid().ToString("N"));
+            using (FileStream file = new FileStream(backup, FileMode.CreateNew, FileAccess.Write))
+                file.Write(original, 0, original.Length);
+            Say("   已备份原 hosts -> " + backup, ConsoleColor.Gray);
+
+            string temp = Path.Combine(Path.GetDirectoryName(path), Path.GetRandomFileName());
+            bool created = false;
             try
             {
-                byte[] raw = File.ReadAllBytes(path);
-                if (raw.Length >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) return new UTF8Encoding(true);
-                if (raw.Length >= 2 && raw[0] == 0xFF && raw[1] == 0xFE) return Encoding.Unicode;
-                if (raw.Length >= 2 && raw[0] == 0xFE && raw[1] == 0xFF) return Encoding.BigEndianUnicode;
+                using (FileStream file = new FileStream(temp, FileMode.CreateNew, FileAccess.Write))
+                {
+                    created = true;
+                    byte[] bytes = enc.GetBytes(result);
+                    file.Write(original, 0, offset);
+                    file.Write(bytes, 0, bytes.Length);
+                    file.Flush(true);
+                }
+                if (!original.SequenceEqual(File.ReadAllBytes(path)))
+                    throw new IOException("hosts 已被其他程序修改, 请重试。");
+                FileAttributes attrs = File.GetAttributes(path);
+                try
+                {
+                    if ((attrs & FileAttributes.ReadOnly) != 0)
+                        File.SetAttributes(path, attrs & ~FileAttributes.ReadOnly);
+                    File.Replace(temp, path, null);
+                }
+                finally
+                {
+                    if (File.Exists(path) && File.GetAttributes(path) != attrs)
+                        File.SetAttributes(path, attrs);
+                }
             }
-            catch { }
-            return Encoding.Default;
-        }
-
-        private static int RemoveBlock()
-        {
-            string p = HostsPath();
-            try { File.SetAttributes(p, FileAttributes.Normal); } catch { }
-            Encoding enc = EncOf(p);
-            string[] src = File.ReadAllLines(p, enc);
-            int removed;
-            string[] outl = StripBlock(src, out removed);
-            File.WriteAllLines(p, outl, enc);
+            finally
+            {
+                if (created && File.Exists(temp)) File.Delete(temp);
+            }
             return removed;
         }
 
-        private static string BackupHosts()
-        {
-            string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SteamFix");
-            if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
-            string dst = Path.Combine(dir, "hosts.bak_" + DateTime.Now.ToString("yyyyMMdd_HHmmss"));
-            File.Copy(HostsPath(), dst, true);
-            return dst;
-        }
-
-        private static void WriteBlock(List<string> lines)
-        {
-            string p = HostsPath();
-            try { File.SetAttributes(p, FileAttributes.Normal); } catch { }
-            Encoding enc = EncOf(p);
-            string[] src = File.ReadAllLines(p, enc);
-            int removed;
-            string[] outl = StripBlock(src, out removed);
-
-            List<string> final = new List<string>(outl);
-            while (final.Count > 0 && final[final.Count - 1].Trim() == "") final.RemoveAt(final.Count - 1);
-            final.Add("");
-            final.Add(BeginMark);
-            final.Add("# Generated by SteamFix v" + Ver + " at " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
-            final.Add("# SteamFix.exe --restore   removes this block.");
-            foreach (string l in lines) final.Add(l);
-            final.Add(EndMark);
-            final.Add("");
-
-            File.WriteAllLines(p, final.ToArray(), enc);
-        }
-
-        private static void FlushDns()
+        private static bool FlushDns(Func<ProcessStartInfo, int, int> runCommand)
         {
             try
             {
-                ProcessStartInfo psi = new ProcessStartInfo("ipconfig", "/flushdns");
+                string ipconfig = Path.Combine(Environment.SystemDirectory, "ipconfig.exe");
+                ProcessStartInfo psi = new ProcessStartInfo(ipconfig, "/flushdns");
                 psi.CreateNoWindow = true;
                 psi.UseShellExecute = false;
-                psi.RedirectStandardOutput = true;
-                Process pr = Process.Start(psi);
-                pr.StandardOutput.ReadToEnd();
-                pr.WaitForExit(10000);
+                int code = runCommand(psi, 10000);
+                if (code != 0) throw new IOException("ipconfig 退出码 " + code);
+                Say("   已刷新 DNS 缓存", ConsoleColor.Gray);
+                return true;
             }
-            catch { }
+            catch (Exception ex)
+            {
+                Say("hosts 已修改, 但刷新 DNS 失败: " + ex.Message + " 请以管理员身份运行 ipconfig /flushdns。", ConsoleColor.Yellow);
+                return false;
+            }
         }
 
         // ---------- Steam ----------
@@ -720,9 +815,8 @@ namespace SteamFix
             if (DryRun) return;
             try
             {
-                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SteamFix");
-                if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
-                string p = Path.Combine(dir, "steamfix.log");
+                Directory.CreateDirectory(DataDir);
+                string p = Path.Combine(DataDir, "steamfix.log");
                 List<string> sb = new List<string>();
                 sb.Add("========== " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " SteamFix v" + Ver + " ==========");
                 sb.AddRange(Log);
